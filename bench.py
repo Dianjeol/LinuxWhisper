@@ -212,7 +212,173 @@ def listen_url(hints):
     return f"wss://api.eu.deepgram.com/v2/listen?{urlencode(params)}"
 
 
+async def capture_local_take(transcriber, events, take, overlay=None):
+    """Clip PCM locally, run Silero VAD segmentation, and wait for the worker thread."""
+    state = transcriber.start_take()
+    captured_until = take.pressed
+
+    def audio(data, adc):
+        nonlocal captured_until
+        captured_until = max(captured_until, adc + len(data) / 2 / RATE)
+        data, adc = clip(data, adc, take.pressed, take.released)
+        if overlay is not None and take.released is None and data:
+            overlay.audio(data, adc)
+        if data:
+            transcriber.feed(state, data)
+
+    while take.released is None or captured_until + 1e-9 < take.released:
+        kind, when, data = await asyncio.wait_for(events.get(), timeout=3)
+        if kind == "audio":
+            audio(data, when)
+        elif kind == "up" and data == take.key and take.released is None:
+            take.released = when
+        elif kind == "error":
+            raise RuntimeError(data)
+    take.flushed = time.monotonic()
+    segments = await asyncio.to_thread(transcriber.finish, state)
+    for index, text in segments.items():
+        take.turns[index] = {"transcript": text}
+
+
+async def run_local(args):
+    from local_backend import LocalTranscriber, default_models_dir
+
+    agent_key = os.environ.get("OPENROUTER_API_KEY")
+    hints = [hint for hint in (args.language or []) if hint != "auto"]
+    language = hints[0] if hints else "de"
+    models_dir = args.models_dir or default_models_dir()
+    print(
+        f"Local offline | model={args.local_model} | lang={language} | "
+        f"threads=2 | vad_silence={args.vad_silence:.2f}s | vad_threshold={args.vad_threshold:.2f} | models={models_dir}",
+        flush=True,
+    )
+    print("Preloading local model and Silero VAD into RAM …", flush=True)
+    transcriber = LocalTranscriber(
+        model_name=args.local_model,
+        models_dir=models_dir,
+        language=language,
+        num_threads=2,
+        min_silence_duration=args.vad_silence,
+        vad_threshold=args.vad_threshold,
+    )
+    print(f"Local model ready in {transcriber.load_seconds:.2f} s.", flush=True)
+
+    desktop = Desktop()
+    await desktop.check()
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+    listening = [False]
+    devices = keyboards(loop, events)
+
+    def microphone(data, frames, timing, status):
+        now = time.monotonic()
+        if status:
+            loop.call_soon_threadsafe(events.put_nowait, ("error", now, f"Audio loss: {status}; measurement invalid."))
+            return
+        if not listening[0]:
+            return
+        adc = now + timing.inputBufferAdcTime - timing.currentTime
+        if not 0 <= timing.currentTime - timing.inputBufferAdcTime < 1:
+            loop.call_soon_threadsafe(events.put_nowait, ("error", now, "No plausible ADC timestamp; measurement aborted."))
+            return
+        loop.call_soon_threadsafe(events.put_nowait, ("audio", adc, bytes(data)))
+
+    print("Hold right Alt/AltGr, speak, release → paste at the current cursor. Ctrl+C quits.")
+    if agent_key:
+        print("Hold F4 → spoken instruction + selected text → DeepSeek response at the cursor.")
+    else:
+        print("F4 disabled: OPENROUTER_API_KEY is missing; AltGr remains available.")
+    print(f"Latency log (ms, one value per dictation): {args.log}", flush=True)
+
+    overlay = None
+    try:
+        if not args.no_overlay:
+            overlay = Overlay(devices, bool(agent_key))
+        with args.log.open("a", encoding="utf-8") as latency_log, sd.RawInputStream(
+                samplerate=RATE, channels=1, dtype="int16", blocksize=FRAME,
+                latency="low", device=args.device, callback=microphone):
+            if overlay is not None:
+                overlay.ready()
+            ready = time.monotonic()
+            app_log(f"ready (local:{args.local_model})")
+            listening[0] = True
+            recent = deque(maxlen=20)
+            print("\nREADY — hold AltGr to dictate (local offline).", flush=True)
+            while True:
+                kind, when, data = await events.get()
+                if kind == "error":
+                    raise FatalError(data)
+                if kind == "audio":
+                    recent.append((kind, when, data))
+                if kind == "down" and when >= ready:
+                    if data == evdev.ecodes.KEY_F4 and not agent_key:
+                        print("F4 requires OPENROUTER_API_KEY.", flush=True)
+                        continue
+                    take = Take(when, key=data)
+                    buffered = list(recent)
+                    remaining = []
+                    while not events.empty():
+                        remaining.append(events.get_nowait())
+                    for event in buffered + remaining:
+                        events.put_nowait(event)
+                    print("RECORDING …", flush=True)
+                    try:
+                        if take.key == evdev.ecodes.KEY_F4:
+                            selection = asyncio.create_task(desktop.selection())
+                            agent = Agent(agent_key)
+                            try:
+                                await capture_local_take(transcriber, events, take, overlay)
+                                instruction = " ".join(m["transcript"] for _, m in sorted(take.turns.items())).strip()
+                                if not instruction:
+                                    print("No text; no agent request and nothing pasted.", flush=True)
+                                else:
+                                    context, target = await selection
+                                    answer = await agent.answer(instruction, context)
+                                    await desktop.paste(answer, target=target)
+                                    print("Agent response pasted at the cursor and available on the clipboard.", flush=True)
+                            except (RuntimeError, OSError, TimeoutError, UnicodeError) as error:
+                                print(f"F4 failed: {error}", flush=True)
+                            finally:
+                                await asyncio.gather(selection, return_exceptions=True)
+                                await agent.close()
+                        else:
+                            await capture_local_take(transcriber, events, take, overlay)
+                            if not take.turns:
+                                stats = getattr(transcriber, "last_stats", {})
+                                print(
+                                    f"No text; nothing pasted or logged. "
+                                    f"(audio={stats.get('duration_s', 0.0):.2f}s, "
+                                    f"peak={stats.get('peak', 0.0):.3f}, "
+                                    f"vad_segments={stats.get('vad_segments', 0)})",
+                                    flush=True,
+                                )
+                            else:
+                                await finish_take(take, desktop, latency_log)
+                    except FatalError:
+                        raise
+                    except Exception as error:
+                        app_log(f"local recording failed: {type(error).__name__}: {error}")
+                        print(f"Recording failed: {error}", flush=True)
+                    recent.clear()
+                    if args.once:
+                        return
+                    ready = time.monotonic()
+                    print("\nREADY — hold AltGr to dictate (local offline).", flush=True)
+    finally:
+        listening[0] = False
+        transcriber.close()
+        for device in devices:
+            loop.remove_reader(device.fd)
+            device.close()
+        if overlay is not None:
+            overlay.close()
+
+
 async def main(args):
+    if getattr(args, "backend", "deepgram") == "local":
+        await run_local(args)
+        return
     key = os.environ.get("DEEPGRAM_API_KEY")
     if not key:
         raise RuntimeError("DEEPGRAM_API_KEY is missing. Start with ./run (loads ~/.bashrc if needed).")
@@ -345,8 +511,20 @@ async def main(args):
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("deepgram", "local"),
+                        default=os.environ.get("BACKEND", "deepgram").lower(),
+                        help="Transcription backend: deepgram (default) or local (sherpa-onnx + Silero VAD)")
+    parser.add_argument("--local-model", choices=("cohere", "parakeet"),
+                        default=os.environ.get("LOCAL_MODEL", "cohere").lower(),
+                        help="Local sherpa-onnx model (default: cohere)")
+    parser.add_argument("--models-dir", type=Path, default=None,
+                        help="Directory containing local models (default: ~/.local/share/linuxwhisper/models)")
+    parser.add_argument("--vad-silence", type=float, default=0.7,
+                        help="Silero VAD pause duration in seconds before flushing a segment (default: 0.7)")
+    parser.add_argument("--vad-threshold", type=float, default=0.3,
+                        help="Silero VAD speech probability threshold (default: 0.3)")
     parser.add_argument("--language", action="append", metavar="CODE",
-                        help="Flux language_hint, repeatable; default: none (auto-detect)")
+                        help="Flux language_hint / local language code (default: auto for deepgram, de for local)")
     parser.add_argument("--chunk-ms", type=int, choices=(20, 40, 80), default=80,
                         help="80 ms recommended by Deepgram; 20/40 ms for comparison")
     parser.add_argument("--device", help="PortAudio device name (list: .venv/bin/python -m sounddevice)")

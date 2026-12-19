@@ -1,3 +1,4 @@
 evdev==2.0.0
 sounddevice==0.5.6
 websockets==17.2
+sherpa-onnx==2.0.4

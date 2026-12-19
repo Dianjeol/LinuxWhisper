@@ -15,8 +15,9 @@ from unittest.mock import patch
 
 import bench
 from agent import Agent
-from bench import RATE, Take, capture_take, main, receive
+from bench import RATE, Take, capture_local_take, capture_take, main, receive
 from evdev.ecodes import KEY_F4, KEY_RIGHTALT
+from local_backend import LocalTranscriber
 from overlay import volume_level
 
 
@@ -217,6 +218,34 @@ class IdleReconnect(unittest.IsolatedAsyncioTestCase):
                     await task
             log = (Path(directory) / 'linuxwhisper' / 'app.log').read_text()
             self.assertIn('connection lost while idle; reconnecting', log)
+
+
+class LocalBackendFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_capture_local_take_clips_boundaries_and_finishes(self):
+        class FakeTranscriber:
+            def __init__(self):
+                self.fed = bytearray()
+
+            def start_take(self):
+                return {}
+
+            def feed(self, state, data):
+                self.fed.extend(data)
+
+            def finish(self, state):
+                return {0: 'Hallo Welt.', 1: 'Test abgeschlossen.'}
+
+        events = asyncio.Queue()
+        adc = 10.0
+        take = Take(adc + 2.5 / RATE, key=KEY_RIGHTALT)
+        events.put_nowait(('audio', adc, struct.pack('<8h', *range(8))))
+        events.put_nowait(('up', adc + 12.5 / RATE, KEY_RIGHTALT))
+        events.put_nowait(('audio', adc + 8 / RATE, struct.pack('<8h', *range(8, 16))))
+        transcriber = FakeTranscriber()
+        await capture_local_take(transcriber, events, take)
+        self.assertEqual(bytes(transcriber.fed), struct.pack('<10h', *range(3, 13)))
+        self.assertEqual(take.turns[0]['transcript'], 'Hallo Welt.')
+        self.assertEqual(take.turns[1]['transcript'], 'Test abgeschlossen.')
 
 
 if __name__ == '__main__':

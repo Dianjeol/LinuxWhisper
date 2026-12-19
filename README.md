@@ -303,6 +303,49 @@ Previously documented: the autostart launch path through `uwsm-app` through **RE
 
 </details>
 
+## Local offline backend (optional)
+
+In addition to the default Deepgram cloud backend, LinuxWhisper supports a local offline backend via **`sherpa-onnx`** and **Silero VAD** (`silero_vad.onnx`) in [local_backend.py](file:///home/david/Work/LinuxWhisper/local_backend.py). The Deepgram path and its latency log remain unchanged by default.
+
+### Switch backends
+
+```bash
+./run --backend local --language de                  # Cohere Transcribe 2.0 Nano (int8), German
+./run --backend local --language en                  # Cohere Transcribe 2.0 Nano (int8), English
+BACKEND=local ./run                                  # Env-var switch (defaults to --language de)
+./run --backend local --local-model parakeet         # Optional fallback: parakeet-primeline-de-int8
+```
+
+Additional options: `--models-dir PATH` (default `~/.local/share/linuxwhisper/models`), `--vad-silence SECONDS` (default `0.7`), and `--vad-threshold PROB` (default `0.3`, lower for quiet microphones). When a recording produces no text, a diagnostic line with audio duration, peak amplitude, and VAD segment count is printed (only on empty takes, never on successful pastes).
+
+For autostart with the local backend (no Deepgram connection opened):
+
+```lua
+o.launch_on_start(os.getenv("HOME") .. "/Work/LinuxWhisper/run --backend local --language de")
+```
+
+### Architecture & hardware tuning
+
+- Models are stored under `~/.local/share/linuxwhisper/models/` and preloaded into RAM before **READY** (`num_threads=2` for the ASR engine, `num_threads=1` for Silero VAD).
+- `silero_vad.onnx` segments speech on pauses (~0.7 s) while AltGr is held and dispatches each segment to a dedicated worker thread so 16 kHz audio capture does not drop frames.
+- On AltGr release, the trailing audio is flushed and the complete joined transcript is passed to the same `Desktop.paste()` path as Deepgram (one paste per dictation).
+- **Cohere Transcribe 2.0 Nano (int8)** (`Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int8`) runs with `use_itn=True`, which selects `<|clean|>` mode (removes filler words/disfluencies) in that export. Because that `sherpa-onnx` export has no automatic language detection, `--language` is required (default `de` in local mode).
+- `DEEPGRAM_API_KEY` is not required when running with `--backend local` / `BACKEND=local`.
+
+### Verified local benchmark (Intel Core i5-5250U, 2 cores, 8 GB RAM, `num_threads=2`)
+
+Tested on `sherpa-onnx==2.0.4` with two published 16 kHz mono WAV samples (no live microphone recording):
+
+| Sample | Duration | Preload | Inference | RTF | RSS after load / inference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| German (`de_16k.wav`) | 2.75 s | 4.03 s | 0.61 s | 0.221 | 523.9 MB / 577.8 MB |
+| English (`en_16k.wav`) | 10.44 s | 4.88 s | 1.84 s | 0.177 | 524.2 MB / 642.4 MB |
+
+- German output: `Alles hat ein Ende, nur die Wurst hat zwei.`
+- German VAD+worker test (two sentences separated by 1.0 s silence): segmented into 2 chunks (`{0: ..., 1: ...}`) in 1.24 s.
+- English output: `He hoped there would be stew for dinner, turnips and carrots, and bruised potatoes, and fat mutton pieces to be ladled out in thick, peppered, flour-fattened sauce.`
+- `.venv/bin/python -m unittest test_flow.py -v`: 10 tests passed (including `LocalBackendFlow.test_capture_local_take_clips_boundaries_and_finishes`).
+
 ## License
 
 [MIT](LICENSE).
