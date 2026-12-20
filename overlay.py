@@ -3,6 +3,7 @@ import math
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -30,6 +31,11 @@ class Overlay:
         self.process = None
         self.audio_socket = None
         self.next_audio = 0.0
+        if not shutil.which("quickshell") and not (
+            os.environ.get("DISPLAY") and Path("/usr/bin/python3").is_file()
+        ):
+            print("Recording overlay unavailable: neither quickshell nor X11 GTK3 available. Dictation remains available.", flush=True)
+            return
         environment = {key: value for key, value in os.environ.items()
                        if key not in ("DEEPGRAM_API_KEY", "OPENROUTER_API_KEY")}
         command = [sys.executable, str(Path(__file__).resolve()),
@@ -99,7 +105,7 @@ def watch(agent_enabled, audio_fd, paths):
     packet = struct.Struct("llHHI")
     devices = []
     visual = None
-    with tempfile.TemporaryDirectory(prefix="linuxwhisper-", dir=os.environ["XDG_RUNTIME_DIR"]) as directory, \
+    with tempfile.TemporaryDirectory(prefix="linuxwhisper-", dir=os.environ.get("XDG_RUNTIME_DIR")) as directory, \
             socket.socket(socket.AF_UNIX) as server, selectors.DefaultSelector() as events, \
             socket.socket(fileno=audio_fd) as audio_channel:
         path = str(Path(directory) / "overlay.sock")
@@ -111,8 +117,12 @@ def watch(agent_enabled, audio_fd, paths):
                 devices.append(fd)
                 events.register(fd, selectors.EVENT_READ, "keyboard")
             environment = dict(os.environ, LINUXWHISPER_OVERLAY_SOCKET=server.getsockname())
+            if shutil.which("quickshell"):
+                visual_cmd = ["quickshell", "-p", str(Path(__file__).with_name("overlay.qml"))]
+            else:
+                visual_cmd = ["/usr/bin/python3", str(Path(__file__).with_name("overlay_gtk.py"))]
             visual = subprocess.Popen(
-                ["quickshell", "-p", str(Path(__file__).with_name("overlay.qml"))],
+                visual_cmd,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=environment,
             )

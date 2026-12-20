@@ -11,7 +11,9 @@ for ((i=1; i<=$#; i++)); do
     backend="${arg#--backend=}"
   fi
 done
-if [[ "$backend" != "local" && ( -z ${DEEPGRAM_API_KEY:-} || -z ${OPENROUTER_API_KEY:-} ) ]]; then
-  exec bash -ic 'exec "$1/.venv/bin/python" "$1/bench.py" "${@:2}"' _ "$here" "$@"
+if [[ "$backend" != "local" && ( -z ${DEEPGRAM_API_KEY:-} || -z ${OPENROUTER_API_KEY:-} ) && -f "$HOME/.bashrc" ]]; then
+  while IFS= read -r line; do
+    eval "$line"
+  done < <(grep -E '^[[:space:]]*export[[:space:]]+(DEEPGRAM_API_KEY|OPENROUTER_API_KEY)=' "$HOME/.bashrc" || true)
 fi
 exec "$here/.venv/bin/python" "$here/bench.py" "$@"

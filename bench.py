@@ -249,7 +249,7 @@ async def run_local(args):
     models_dir = args.models_dir or default_models_dir()
     print(
         f"Local offline | model={args.local_model} | lang={language} | "
-        f"threads=2 | vad_silence={args.vad_silence:.2f}s | vad_threshold={args.vad_threshold:.2f} | models={models_dir}",
+        f"threads={args.threads} | vad_silence={args.vad_silence:.2f}s | vad_threshold={args.vad_threshold:.2f} | models={models_dir}",
         flush=True,
     )
     print("Preloading local model and Silero VAD into RAM …", flush=True)
@@ -257,7 +257,7 @@ async def run_local(args):
         model_name=args.local_model,
         models_dir=models_dir,
         language=language,
-        num_threads=2,
+        num_threads=args.threads,
         min_silence_duration=args.vad_silence,
         vad_threshold=args.vad_threshold,
     )
@@ -355,6 +355,12 @@ async def run_local(args):
                                 )
                             else:
                                 await finish_take(take, desktop, latency_log)
+                                stats = getattr(transcriber, "last_stats", {})
+                                print(
+                                    f"Local VAD: vad_segments={stats.get('vad_segments', 0)}, "
+                                    f"audio={stats.get('duration_s', 0.0):.2f}s",
+                                    flush=True,
+                                )
                     except FatalError:
                         raise
                     except Exception as error:
@@ -363,6 +369,8 @@ async def run_local(args):
                     recent.clear()
                     if args.once:
                         return
+                    if overlay is not None:
+                        overlay.ready()
                     ready = time.monotonic()
                     print("\nREADY — hold AltGr to dictate (local offline).", flush=True)
     finally:
@@ -523,6 +531,8 @@ def arguments():
                         help="Silero VAD pause duration in seconds before flushing a segment (default: 0.7)")
     parser.add_argument("--vad-threshold", type=float, default=0.3,
                         help="Silero VAD speech probability threshold (default: 0.3)")
+    parser.add_argument("--threads", type=int, default=2,
+                        help="CPU threads for the local ASR engine (default: 2)")
     parser.add_argument("--language", action="append", metavar="CODE",
                         help="Flux language_hint / local language code (default: auto for deepgram, de for local)")
     parser.add_argument("--chunk-ms", type=int, choices=(20, 40, 80), default=80,
